@@ -25,6 +25,7 @@ from app.config import settings
 from app.db.repository import get_supabase
 from app.logging import logger
 from app.services.storage import public_url_for, upload_file_to_storage, download_from_storage
+from app.services.catalogue_import.db import fetch_all_products
 from app.services.catalogue_import.photos import PhotoSummary, extract_photos_from_zip, process_and_strip_exif, get_cached_photo_url, cache_photo_url
 from app.services.catalogue_import.safe_fetch import validate_wholesaler_storage_path, safe_fetch_image
 
@@ -82,12 +83,14 @@ async def commit_catalogue_import_job(
             raise CommitError(f"Job cannot be committed in status '{current.get('status')}'. Must be 'ready'.")
 
     # 2. Fetch existing products for this wholesaler
-    existing_res = sb.table("products").select(
-        "id, product_code, import_snapshot, raw_image_url, images, ai_processing_state, is_published, extra_attributes"
-    ).eq("wholesaler_id", wholesaler_id).execute()
+    existing_products = fetch_all_products(
+        sb,
+        wholesaler_id,
+        "id, product_code, import_snapshot, raw_image_url, images, ai_processing_state, is_published, extra_attributes",
+    )
 
     existing_by_code: dict[str, dict[str, Any]] = {}
-    for p in existing_res.data or []:
+    for p in existing_products:
         if p.get("product_code"):
             existing_by_code[p["product_code"].strip().upper()] = p
 

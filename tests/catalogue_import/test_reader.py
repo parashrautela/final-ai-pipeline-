@@ -182,15 +182,22 @@ def test_e_hostile_and_broken():
 
 
 def test_f_too_many_rows_refused():
-    """Test F (.csv): 5,001 data rows -> refused with 5,000 row limit message."""
+    """Test F (.csv): 5,001 data rows now accepted; 20,001 data rows -> refused with 20,000 row limit message."""
     file_path = FIXTURES_DIR / "F_too_many_rows.csv"
     assert file_path.exists()
 
     data = file_path.read_bytes()
-    with pytest.raises(ReaderLimitExceeded) as exc_info:
-        read_source_file(data, file_path.name)
+    res = read_source_file(data, file_path.name)
+    assert len(res.rows) == 5001
 
-    assert "5,000 rows" in str(exc_info.value)
+    over_limit_csv = (
+        "Code,Title,Gross Wt\n"
+        + "".join(f"P{i},Ring {i},5.0\n" for i in range(20001))
+    ).encode("utf-8")
+    with pytest.raises(ReaderLimitExceeded) as exc_info:
+        read_source_file(over_limit_csv, "too_many_rows.csv")
+
+    assert "20,000 rows" in str(exc_info.value)
     assert "split the file" in str(exc_info.value).lower()
 
 
@@ -212,7 +219,7 @@ def test_zip_security():
 
 @pytest.mark.asyncio
 async def test_read_endpoint_marks_job_failed_on_row_limit():
-    """Item 4: Over-limit file marks job status='failed' with 5000-row message in error."""
+    """Item 4: Over-limit file marks job status='failed' with 20,000-row message in error."""
     from unittest.mock import MagicMock, patch
     from fastapi import HTTPException
     from app.routers.catalogue_import import read_job
@@ -225,15 +232,16 @@ async def test_read_endpoint_marks_job_failed_on_row_limit():
         "wholesaler_id": user_id,
         "status": "uploaded",
         "source_kind": "file",
-        "source_files": [{"name": "F_too_many_rows.csv", "path": f"{user_id}/F_too_many_rows.csv"}],
+        "source_files": [{"name": "too_many_rows.csv", "path": f"{user_id}/too_many_rows.csv"}],
     }
 
     mock_sb = MagicMock()
     mock_sb.table().select().eq().execute.return_value = MagicMock(data=[mock_job])
 
-    file_path = FIXTURES_DIR / "F_too_many_rows.csv"
-    assert file_path.exists()
-    f_bytes = file_path.read_bytes()
+    f_bytes = (
+        "Code,Title,Gross Wt\n"
+        + "".join(f"P{i},Ring {i},5.0\n" for i in range(20001))
+    ).encode("utf-8")
 
     with patch("app.routers.catalogue_import.get_owned_job", return_value=mock_job), \
          patch("app.routers.catalogue_import.get_supabase", return_value=mock_sb), \
@@ -243,13 +251,13 @@ async def test_read_endpoint_marks_job_failed_on_row_limit():
             await read_job(job_id=job_id, user_id=user_id)
 
         assert exc_info.value.status_code == 400
-        assert "5,000 rows" in exc_info.value.detail
+        assert "20,000 rows" in exc_info.value.detail
 
         # Check job updated to status='failed' with error and summary={'create': 0}
         update_calls = mock_sb.table("catalogue_import_jobs").update.call_args_list
         failed_update = next((c[0][0] for c in update_calls if c[0][0].get("status") == "failed"), None)
         assert failed_update is not None, "catalogue_import_jobs was not updated with status='failed'"
-        assert "5,000 rows" in failed_update["error"]
+        assert "20,000 rows" in failed_update["error"]
         assert failed_update["summary"] == {"create": 0}
 
 

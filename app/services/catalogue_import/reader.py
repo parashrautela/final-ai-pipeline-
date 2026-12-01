@@ -22,7 +22,7 @@ from odf.table import Table, TableCell, TableRow
 from odf.text import P
 
 # Limits from plan section 5
-MAX_DATA_ROWS = 5000
+MAX_DATA_ROWS = 20000
 MAX_SHEET_BYTES = 25 * 1024 * 1024       # 25 MB
 MAX_ZIP_BYTES = 200 * 1024 * 1024         # 200 MB
 MAX_ZIP_UNCOMPRESSED = 1024 * 1024 * 1024 # 1 GB
@@ -530,7 +530,7 @@ def read_csv(data: bytes, filename: str = "data.csv") -> tuple[list[SheetInfo], 
 def read_source_file(data: bytes, filename: str = "", selected_sheets: Optional[list[str]] = None) -> ReadResult:
     """
     Main entry point for reading any uploaded spreadsheet file.
-    Validates limits (file size and 5,000 data row cap).
+    Validates limits (file size and 20,000 data row cap).
     """
     if len(data) > MAX_SHEET_BYTES:
         raise ReaderLimitExceeded(
@@ -553,11 +553,11 @@ def read_source_file(data: bytes, filename: str = "", selected_sheets: Optional[
     else:
         raise ValueError(f"Unsupported spreadsheet format: {fmt}")
 
-    # Enforce 5,000 row hard limit
+    # Enforce 20,000 row hard limit
     total_rows = len(rows)
     if total_rows > MAX_DATA_ROWS:
         raise ReaderLimitExceeded(
-            f"File exceeds maximum limit of 5,000 rows ({total_rows} rows found). Please split the file into smaller batches."
+            f"File exceeds maximum limit of 20,000 rows ({total_rows} rows found). Please split the file into smaller batches."
         )
 
     # Check for multiple visible product sheets

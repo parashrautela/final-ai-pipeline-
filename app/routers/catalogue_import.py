@@ -31,6 +31,7 @@ from app.auth import resolve_user_id
 from app.db.repository import get_supabase
 from app.logging import logger
 from app.services.catalogue_import.commit import commit_catalogue_import_job
+from app.services.catalogue_import.db import fetch_all_products, update_analysis_rows
 from app.services.catalogue_import.gsheet import GoogleSheetError, fetch_google_sheet_xlsx
 from app.services.catalogue_import.mapper import analyze_import, find_best_matching_profile
 from app.services.catalogue_import.merge import detect_intra_job_duplicates, merge_rows_with_existing
@@ -510,10 +511,11 @@ async def _run_analyze_pipeline(job: dict[str, Any], user_id: str) -> dict[str, 
         valid_photos = await asyncio.to_thread(extract_photos_from_zip, zip_bytes, photo_summary)
 
     # 6. Fetch existing products for wholesaler
-    existing_res = sb.table("products").select(
-        "id, product_code, import_snapshot, raw_image_url, images, is_published, extra_attributes, title, jewellery_type, category, style, size, metal_purity, gross_weight, stone_weight, net_weight, stock_available, make_to_order_days, import_job_id"
-    ).eq("wholesaler_id", user_id).execute()
-    existing_products = existing_res.data or []
+    existing_products = fetch_all_products(
+        sb,
+        user_id,
+        "id, product_code, import_snapshot, raw_image_url, images, is_published, extra_attributes, title, jewellery_type, category, style, size, metal_purity, gross_weight, stone_weight, net_weight, stock_available, make_to_order_days, import_job_id",
+    )
 
     if job["source_kind"] == "images_only":
         match_photos_images_only(existing_products, valid_photos, photo_summary)
@@ -554,15 +556,7 @@ async def _run_analyze_pipeline(job: dict[str, Any], user_id: str) -> dict[str, 
         summary = merge_rows_with_existing(norm_rows, existing_products, relevant_previous_codes=relevant_codes)
 
     # 7. Update catalogue_import_rows in DB
-    for r in norm_rows:
-        sb.table("catalogue_import_rows").update({
-            "normalized": r.to_normalized_dict(),
-            "product_code": r.product_code,
-            "action": r.action,
-            "changes": r.changes,
-            "messages": r.messages,
-            "photo_refs": [p.filename for p in ([r.photo_file] if r.photo_file else []) + r.extra_photos],
-        }).eq("job_id", job_id).eq("sheet", r.sheet).eq("row_number", r.row_number).execute()
+    await update_analysis_rows(sb, job_id, norm_rows)
 
     sb.table("catalogue_import_jobs").update({
         "status": "ready",

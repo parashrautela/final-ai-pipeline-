@@ -292,11 +292,11 @@ async def test_auto_profile_reuse_and_not_in_file_calculation():
         {"id": "p-4", "product_code": "110001", "import_job_id": a1_job_id, "import_snapshot": {"gross_weight": 15.0}, "gross_weight": 20.0, "is_published": False, "ai_processing_state": "none", "extra_attributes": {}},
         {"id": "p-5", "product_code": "110002", "import_job_id": a1_job_id, "import_snapshot": {"gross_weight": 16.0}, "gross_weight": 22.0, "is_published": False, "ai_processing_state": "none", "extra_attributes": {}},
     ]
-    # Existing products query
-    mock_sb.table().select().eq().execute.side_effect = [
-        MagicMock(data=[saved_profile]),  # catalogue_import_profiles lookup
-        MagicMock(data=existing_mock_products),  # products query
-    ]
+    # Existing products query (paged via .order("id").range(...))
+    mock_sb.table().select().eq().execute.return_value = MagicMock(data=[saved_profile])
+    mock_sb.table().select().eq().order().range().execute.return_value = MagicMock(
+        data=existing_mock_products
+    )
 
     with patch("app.routers.catalogue_import.get_supabase", return_value=mock_sb), \
          patch("app.routers.catalogue_import.download_from_storage", return_value=a2_bytes):
@@ -385,8 +385,8 @@ async def test_commit_conflict_resolutions_mine_and_sheet():
     jobs_table.select().eq().execute.return_value = MagicMock(data=[job_mock])
     jobs_table.update().eq().execute.return_value = MagicMock(data=[])
 
-    # Products table: existing products
-    products_table.select().eq().execute.return_value = MagicMock(data=[existing_p1, existing_p2])
+    # Products table: existing products (paged via .order("id").range(...))
+    products_table.select().eq().order().range().execute.return_value = MagicMock(data=[existing_p1, existing_p2])
 
     # Rows table: first chunk returns 2 rows, next returns empty
     rows_table.select().eq().in_().is_().order().limit().execute.side_effect = [
@@ -526,7 +526,7 @@ async def test_get_limits_endpoint():
     from app.routers.catalogue_import import get_import_limits
 
     limits = await get_import_limits()
-    assert limits["max_rows"] == 5000
+    assert limits["max_rows"] == 20000
     assert limits["max_sheet_mb"] == 25
     assert limits["max_zip_mb"] == 200
 
