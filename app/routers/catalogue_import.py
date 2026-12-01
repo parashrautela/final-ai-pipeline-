@@ -90,6 +90,7 @@ class CreateJobRequest(BaseModel):
     source_files: list[dict[str, Any]] = Field(default_factory=list)
     gsheet_url: Optional[str] = None
     profile_id: Optional[str] = None
+    catalogue_id: Optional[str] = None
 
 
 class AnswersRequest(BaseModel):
@@ -148,6 +149,18 @@ async def create_import_job(
         if not prof_res.data:
             raise HTTPException(status_code=403, detail="Profile not found or access denied.")
 
+    # Validate catalogue ownership
+    if req.catalogue_id is not None:
+        cat_res = (
+            sb.table("catalogues")
+            .select("id")
+            .eq("id", req.catalogue_id)
+            .eq("wholesaler_id", user_id)
+            .execute()
+        )
+        if not cat_res.data:
+            raise HTTPException(status_code=403, detail="Catalogue not found or access denied.")
+
     payload = {
         "wholesaler_id": user_id,
         "source_kind": req.source_kind,
@@ -157,6 +170,8 @@ async def create_import_job(
         "status": "uploaded",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    if req.catalogue_id is not None:
+        payload["catalogue_id"] = req.catalogue_id
 
     res = sb.table("catalogue_import_jobs").insert(payload).execute()
     if not res.data:
@@ -460,6 +475,8 @@ async def _run_analyze_pipeline(job: dict[str, Any], user_id: str) -> dict[str, 
             "created_at": now_iso,
             "updated_at": now_iso,
         }
+        if job.get("catalogue_id") is not None:
+            new_prof_payload["catalogue_id"] = job["catalogue_id"]
         ins_prof = sb.table("catalogue_import_profiles").insert(new_prof_payload).execute()
         if ins_prof.data:
             new_id = ins_prof.data[0]["id"]

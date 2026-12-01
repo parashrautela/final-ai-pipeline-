@@ -157,6 +157,7 @@ async def commit_catalogue_import_job(
                     job_id=job_id,
                     code=row.get("product_code"),
                     norm=norm,
+                    catalogue_id=job.get("catalogue_id"),
                 )
 
                 # Process photo if present
@@ -371,9 +372,10 @@ def _build_product_payload(
     job_id: str,
     code: Optional[str],
     norm: dict[str, Any],
+    catalogue_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Assemble products insert dictionary."""
-    return {
+    payload = {
         "wholesaler_id": wholesaler_id,
         "product_code": code,
         "import_job_id": job_id,
@@ -393,6 +395,9 @@ def _build_product_payload(
         "stock_available": norm.get("stock_available", False),
         "make_to_order_days": norm.get("make_to_order_days"),
     }
+    if catalogue_id is not None:
+        payload["catalogue_id"] = catalogue_id
+    return payload
 
 
 def _build_update_payload(

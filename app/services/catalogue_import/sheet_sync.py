@@ -177,10 +177,18 @@ async def check_linked_sheet(profile: dict, *, notify: bool = False) -> dict:
     if new_hash == last_hash and not stale:
         return sheet_state(sb, stamp(last_check_error=None), changed=False)
 
-    job_id = (sb.table("catalogue_import_jobs").insert({
-        "wholesaler_id": user_id, "source_kind": "gsheet", "gsheet_url": profile["gsheet_url"],
-        "profile_id": pid, "status": "uploaded", "created_at": now_iso,
-    }).execute().data or [{}])[0].get("id")
+    job_payload: dict[str, Any] = {
+        "wholesaler_id": user_id,
+        "source_kind": "gsheet",
+        "gsheet_url": profile["gsheet_url"],
+        "profile_id": pid,
+        "status": "uploaded",
+        "created_at": now_iso,
+    }
+    if profile.get("catalogue_id") is not None:
+        job_payload["catalogue_id"] = profile["catalogue_id"]
+
+    job_id = (sb.table("catalogue_import_jobs").insert(job_payload).execute().data or [{}])[0].get("id")
 
     try:
         await ci.read_job(job_id, user_id)
