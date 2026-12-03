@@ -7,11 +7,13 @@ delimiters, and size/row limits against the test fixtures.
 """
 
 import asyncio
+import time
 from pathlib import Path
 import pytest
 
 from app.services.catalogue_import.reader import (
     read_source_file,
+    read_html_table,
     detect_format_by_content,
     check_zip_security,
     ReaderLimitExceeded,
@@ -408,5 +410,136 @@ async def test_concurrent_read_calls_atomic_claim():
         analyze_res = await analyze_job_endpoint(job_id=job_id, user_id=user_id)
         assert analyze_res["status"] == "ready"
         assert job_record["status"] == "ready"
+
+
+def _build_synthetic_html_export(num_data_rows: int = 12) -> bytes:
+    headers = [
+        "S.No", "Barcode", "Product", "Type", "Metal", "Purity",
+        "Gross Weight(g)", "Stone Weight(g)", "Net Weight(g)", "In Stock", "Sold To",
+    ]
+    header_cells = "".join(f"<td>{h}</td>" for h in headers)
+    rows_html = [
+        "<tr><td>&nbsp;</td></tr>",
+        "<tr><td>SUMMARY REPORT FROM 01/01/2026 TO 31/01/2026</td></tr>",
+        f"<tr>{header_cells}</tr>",
+    ]
+    for i in range(1, num_data_rows + 1):
+        product = f"<b>Gold&nbsp;Ring</b> {i}" if i % 2 == 1 else f"<span>Chain &amp; Pendant</span><br>Design {i}"
+        rows_html.append(
+            "<tr>"
+            f"<td>{i}</td>"
+            f"<td>BR-{1000 + i}</td>"
+            f"<td>{product}</td>"
+            f"<td>Ring&nbsp;</td>"
+            f"<td>Gold</td>"
+            f"<td>22K</td>"
+            f"<td>{10.0 + i:.2f}</td>"
+            f"<td>1.5</td>"
+            f"<td>{8.5 + i:.2f}</td>"
+            f"<td><b>Yes</b></td>"
+            f"<td>&nbsp;</td>"
+            "</tr>"
+        )
+    rows_html.append("<tr><td>&nbsp;</td><td></td><td></td></tr>")
+    rows_html.append(
+        "<tr><td>Total</td><td></td><td></td><td></td><td></td><td></td>"
+        "<td>198.00</td><td>18.0</td><td>180.00</td><td>12</td><td></td></tr>"
+    )
+    html = (
+        "\ufeff"
+        "<html xmlns:o='urn:schemas-microsoft-com:office:office' "
+        "xmlns:x='urn:schemas-microsoft-com:office:excel'>"
+        "<head><style>td { color: black; }</style><script>var ignoreMe = 1;</script></head>"
+        "<body><table>"
+        + "".join(rows_html)
+        + "</table></body></html>"
+    )
+    return html.encode("utf-8")
+
+
+def test_html_table_saved_as_xls():
+    """HTML table export saved with .xls extension is detected as html and parsed cleanly."""
+    data = _build_synthetic_html_export(num_data_rows=12)
+
+    assert detect_format_by_content(data, "exportData.xls") == "html"
+    assert detect_format_by_content(b"  \n<!DOCTYPE html><table></table>", "x.xls") == "html"
+    assert detect_format_by_content(b"\xef\xbb\xbf\t<table><tr><td>a</td></tr></table>", "x.xls") == "html"
+
+    res = read_source_file(data, "exportData.xls")
+    assert res.source_kind == "html"
+    assert res.encoding == "utf-8"
+    assert res.delimiter is None
+    assert len(res.sheets) == 1
+
+    sheet = res.sheets[0]
+    assert sheet.name == "exportData"
+    assert sheet.header_row_index == 3
+    assert sheet.headers == [
+        "S.No", "Barcode", "Product", "Type", "Metal", "Purity",
+        "Gross Weight(g)", "Stone Weight(g)", "Net Weight(g)", "In Stock", "Sold To",
+    ]
+    assert len(sheet.headers) == 11
+    assert sheet.row_count == 12
+    assert len(res.rows) == 12
+
+    first = res.rows[0]
+    assert first.row_number == 4
+    assert first.raw["S.No"] == "1"
+    assert first.raw["Barcode"] == "BR-1001"
+    assert first.raw["Product"] == "Gold Ring 1"
+    assert first.raw["Type"] == "Ring"
+    assert first.raw["In Stock"] == "Yes"
+    assert first.raw["Sold To"] == ""
+
+    second = res.rows[1]
+    assert second.raw["Product"] == "Chain & Pendant Design 2"
+
+    # Total and blank rows skipped
+    assert all(r.raw["S.No"] != "Total" for r in res.rows)
+    assert all(r.raw["S.No"] != "" for r in res.rows)
+
+
+def test_html_table_10000_rows_performance():
+    """10,000-row HTML table export reads well under 5 seconds."""
+    data = _build_synthetic_html_export(num_data_rows=10000)
+
+    t0 = time.monotonic()
+    res = read_source_file(data, "exportData.xls")
+    elapsed = time.monotonic() - t0
+
+    assert len(res.rows) == 10000
+    assert elapsed < 5.0, f"10,000-row HTML table took {elapsed:.2f}s (expected < 5s)"
+
+
+def test_html_table_picks_largest_table_and_handles_colspan():
+    """Skips 1-row banner table, picks largest table, ignores scripts/styles, keeps 1 cell for colspan."""
+    html = (
+        "<html><head><title>Ignored</title></head><body>"
+        "<table><tr><td>Banner</td></tr></table>"
+        "<table>"
+        "<tr><td>Code</td><td>Name</td><td>Weight</td></tr>"
+        "<tr><td colspan='2'>A1<script>bad()</script></td><td>Ring</td><td>5.0</td></tr>"
+        "<tr><td>A2</td><td>Bangle<style>.x{}</style></td><td>10.0</td></tr>"
+        "</table>"
+        "</body></html>"
+    ).encode("utf-8")
+    sheets, rows, _ = read_html_table(html, "report.xls")
+    assert len(sheets) == 1
+    assert len(rows) == 2
+    assert rows[0].raw == {"Code": "A1", "Name": "Ring", "Weight": "5"}
+    assert rows[1].raw == {"Code": "A2", "Name": "Bangle", "Weight": "10"}
+
+
+def test_csv_field_limit_exceeded_raises_friendly_error():
+    """Unterminated quote CSV with >131,072 char field raises ReaderLimitExceeded with friendly message."""
+    bad_csv = b'Code,Title,Weight\n1,"' + (b"X" * 200_005)
+    with pytest.raises(ReaderLimitExceeded) as exc_info:
+        read_source_file(bad_csv, "broken.csv")
+
+    assert str(exc_info.value) == (
+        "This file could not be read as a spreadsheet. "
+        "Open it in Excel or Google Sheets and save it again as .xlsx or .csv."
+    )
+
 
 

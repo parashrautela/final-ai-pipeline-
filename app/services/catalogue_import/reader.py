@@ -12,6 +12,7 @@ import io
 import re
 import zipfile
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from typing import Any, List, Optional, Tuple
 
 import charset_normalizer
@@ -60,7 +61,7 @@ class SheetInfo:
 
 @dataclass
 class ReadResult:
-    source_kind: str  # "xlsx", "xls", "ods", "csv"
+    source_kind: str  # "xlsx", "xls", "ods", "csv", "html"
     sheets: list[SheetInfo]
     rows: list[RawRow]
     duplicate_headers_by_sheet: dict[str, list[str]] = field(default_factory=dict)
@@ -90,6 +91,13 @@ def detect_format_by_content(data: bytes, filename: str = "") -> str:
 
     if len(data) >= 8 and data[:8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1":
         return "xls"
+
+    head = data[:2048]
+    if head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:]
+    head_stripped = head.lstrip().lower()
+    if head_stripped.startswith((b"<html", b"<!doctype html", b"<table")):
+        return "html"
 
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
     if ext in ("csv", "tsv", "txt"):
@@ -485,17 +493,10 @@ def read_ods(data: bytes, selected_sheets: Optional[list[str]] = None) -> tuple[
     return sheet_infos, all_raw_rows, duplicate_headers_map
 
 
-def read_csv(data: bytes, filename: str = "data.csv") -> tuple[list[SheetInfo], list[RawRow], dict[str, list[str]], str, str]:
-    """Reads CSV / TSV / text files with encoding and delimiter sniffing."""
-    encoding, delimiter = sniff_text_encoding_and_delimiter(data)
-    text = data.decode(encoding, errors="replace")
-    sheet_name = filename.rsplit(".", 1)[0] if "." in filename else "CSV"
-
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-    rows_data: list[list[str]] = []
-    for r in reader:
-        rows_data.append([format_cell_value(c) for c in r])
-
+def _build_sheet(
+    rows_data: list[list[str]], sheet_name: str
+) -> tuple[list[SheetInfo], list[RawRow], dict[str, list[str]]]:
+    """Build SheetInfo, parsed RawRows, and duplicate header map from normalized rows."""
     header_idx, headers, dups = detect_header_row(rows_data)
     duplicate_headers_map: dict[str, list[str]] = {}
     if dups:
@@ -524,7 +525,160 @@ def read_csv(data: bytes, filename: str = "data.csv") -> tuple[list[SheetInfo], 
         row_count=candidate_count,
     )
 
-    return [sheet_info], parsed_rows, duplicate_headers_map, encoding, delimiter
+    return [sheet_info], parsed_rows, duplicate_headers_map
+
+
+class _TableState:
+    __slots__ = ("rows", "current_row", "in_cell", "cell_chunks")
+
+    def __init__(self) -> None:
+        self.rows: list[list[str]] = []
+        self.current_row: Optional[list[str]] = None
+        self.in_cell: bool = False
+        self.cell_chunks: list[str] = []
+
+
+class _HTMLTableParser(HTMLParser):
+    """Stdlib HTMLParser extracting tables as lists of rows of cleaned cell strings."""
+
+    _SKIP_TAGS = frozenset(("script", "style", "head"))
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tables: list[list[list[str]]] = []
+        self._table_stack: list[_TableState] = []
+        self._skip_stack: list[str] = []
+
+    def _flush_cell(self, state: _TableState) -> None:
+        if state.in_cell:
+            if state.current_row is None:
+                state.current_row = []
+            text = " ".join("".join(state.cell_chunks).split())
+            state.current_row.append(text)
+            state.in_cell = False
+            state.cell_chunks = []
+
+    def _flush_row(self, state: _TableState) -> None:
+        self._flush_cell(state)
+        if state.current_row is not None:
+            state.rows.append(state.current_row)
+            state.current_row = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        if tag in self._SKIP_TAGS:
+            self._skip_stack.append(tag)
+            return
+        if self._skip_stack:
+            # Recover if malformed HTML omits </head> before <body> or <table>
+            if (
+                tag in ("body", "table")
+                and "head" in self._skip_stack
+                and "script" not in self._skip_stack
+                and "style" not in self._skip_stack
+            ):
+                self._skip_stack.clear()
+            else:
+                return
+
+        if tag == "table":
+            state = _TableState()
+            self._table_stack.append(state)
+            self.tables.append(state.rows)
+        elif self._table_stack:
+            state = self._table_stack[-1]
+            if tag == "tr":
+                self._flush_row(state)
+                state.current_row = []
+            elif tag in ("td", "th"):
+                if state.current_row is None:
+                    state.current_row = []
+                if state.in_cell:
+                    self._flush_cell(state)
+                state.in_cell = True
+                state.cell_chunks = []
+            elif tag == "br" and state.in_cell:
+                state.cell_chunks.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._skip_stack:
+            if tag in self._SKIP_TAGS and tag in self._skip_stack:
+                while self._skip_stack:
+                    if self._skip_stack.pop() == tag:
+                        break
+            return
+
+        if not self._table_stack:
+            return
+        state = self._table_stack[-1]
+        if tag in ("td", "th"):
+            self._flush_cell(state)
+        elif tag == "tr":
+            self._flush_row(state)
+        elif tag == "table":
+            self._flush_row(state)
+            self._table_stack.pop()
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_stack or not self._table_stack:
+            return
+        state = self._table_stack[-1]
+        if state.in_cell:
+            state.cell_chunks.append(data)
+
+    def close(self) -> None:
+        super().close()
+        while self._table_stack:
+            state = self._table_stack.pop()
+            self._flush_row(state)
+
+
+def read_html_table(
+    data: bytes, filename: str = "data.html"
+) -> tuple[list[SheetInfo], list[RawRow], dict[str, list[str]]]:
+    """Reads HTML table exports (often saved with an .xls extension by ERP/billing tools)."""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        best = charset_normalizer.from_bytes(data[:50000]).best()
+        encoding = best.encoding if best and best.encoding else "latin-1"
+        text = data.decode(encoding, errors="replace")
+
+    sheet_name = filename.rsplit(".", 1)[0] if "." in filename else "HTML"
+
+    parser = _HTMLTableParser()
+    parser.feed(text)
+    parser.close()
+
+    candidate_tables = [t for t in parser.tables if len(t) >= 2]
+    if candidate_tables:
+        chosen_table = max(candidate_tables, key=len)
+    elif parser.tables:
+        chosen_table = max(parser.tables, key=len)
+    else:
+        chosen_table = []
+
+    rows_data = [[format_cell_value(c) for c in r] for r in chosen_table]
+    return _build_sheet(rows_data, sheet_name)
+
+
+def read_csv(data: bytes, filename: str = "data.csv") -> tuple[list[SheetInfo], list[RawRow], dict[str, list[str]], str, str]:
+    """Reads CSV / TSV / text files with encoding and delimiter sniffing."""
+    encoding, delimiter = sniff_text_encoding_and_delimiter(data)
+    text = data.decode(encoding, errors="replace")
+    sheet_name = filename.rsplit(".", 1)[0] if "." in filename else "CSV"
+
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    rows_data: list[list[str]] = []
+    try:
+        for r in reader:
+            rows_data.append([format_cell_value(c) for c in r])
+    except csv.Error as exc:
+        raise ReaderLimitExceeded(
+            "This file could not be read as a spreadsheet. Open it in Excel or Google Sheets and save it again as .xlsx or .csv."
+        ) from exc
+
+    sheets, parsed_rows, duplicate_headers_map = _build_sheet(rows_data, sheet_name)
+    return sheets, parsed_rows, duplicate_headers_map, encoding, delimiter
 
 
 def read_source_file(data: bytes, filename: str = "", selected_sheets: Optional[list[str]] = None) -> ReadResult:
@@ -550,6 +704,9 @@ def read_source_file(data: bytes, filename: str = "", selected_sheets: Optional[
         enc, delim = None, None
     elif fmt == "csv":
         sheets, rows, dups, enc, delim = read_csv(data, filename or "data.csv")
+    elif fmt == "html":
+        sheets, rows, dups = read_html_table(data, filename or "data.html")
+        enc, delim = "utf-8", None
     else:
         raise ValueError(f"Unsupported spreadsheet format: {fmt}")
 
