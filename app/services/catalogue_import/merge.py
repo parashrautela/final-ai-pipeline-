@@ -56,19 +56,31 @@ def values_equal(v1: Any, v2: Any, field_name: str) -> bool:
     return str(v1).strip().lower() == str(v2).strip().lower()
 
 
-def detect_intra_job_duplicates(rows: list[NormalizedRow]):
+DUP_POLICIES = ("keep_first", "keep_last", "keep_all", "skip_all")
+
+
+def detect_intra_job_duplicates(
+    rows: list[NormalizedRow],
+    policy: Optional[str] = None,
+    taken_codes: Optional[set[str]] = None,
+) -> dict[str, int]:
     """
     Checks for duplicate codes within one job:
     - Identical rows: keep one, mark other as 'duplicate_skipped'.
-    - Same code with different values: mark both rows as 'error'.
+    - Same code with different values: the wholesaler's answer to q_dup_codes decides
+      (keep_first / keep_last / keep_all as CODE-2, CODE-3 / skip_all); unanswered = 'error' on every copy.
+    Returns {"duplicate_codes": codes repeated with different values, "duplicate_rows": rows involved}.
     """
     by_code: dict[str, list[NormalizedRow]] = {}
     for r in rows:
-        if not r.product_code or r.is_error or r.is_skipped:
+        # duplicate_skipped rows were settled by an earlier pass (merge calls this again)
+        if not r.product_code or r.is_error or r.is_skipped or r.action == "duplicate_skipped":
             continue
         c = r.product_code.upper()
         by_code.setdefault(c, []).append(r)
 
+    stats = {"duplicate_codes": 0, "duplicate_rows": 0}
+    used = {c.upper() for c in (taken_codes or set())} | set(by_code)
     for code, group in by_code.items():
         if len(group) <= 1:
             continue
@@ -93,14 +105,39 @@ def detect_intra_job_duplicates(rows: list[NormalizedRow]):
                 dup.action = "duplicate_skipped"
                 dup.messages.append({"level": "info", "field": "product_code", "text": "identical duplicate row skipped"})
         else:
-            # Same code with different values -> ALL get error!
-            for r in group:
-                r.action = "error"
-                r.messages.append({
-                    "level": "error",
-                    "field": "product_code",
-                    "text": "same code appears twice with different values",
-                })
+            stats["duplicate_codes"] += 1
+            stats["duplicate_rows"] += len(group)
+            if policy in ("keep_first", "keep_last"):
+                keep = group[0] if policy == "keep_first" else group[-1]
+                for r in group:
+                    if r is not keep:
+                        r.action = "duplicate_skipped"
+                        r.messages.append({"level": "info", "field": "product_code",
+                                           "text": f"code repeated; kept the {'first' if policy == 'keep_first' else 'last'} copy"})
+            elif policy == "keep_all":
+                n = 2
+                for r in group[1:]:
+                    while f"{code}-{n}" in used:
+                        n += 1
+                    new_code = f"{r.product_code}-{n}"  # original casing and leading zeros
+                    used.add(new_code.upper())
+                    r.messages.append({"level": "warning", "field": "product_code",
+                                       "text": f"code repeated; imported as {new_code}"})
+                    r.product_code = new_code
+            elif policy == "skip_all":
+                for r in group:
+                    r.action = "skipped"
+                    r.messages.append({"level": "info", "field": "product_code", "text": "code repeated; skipped"})
+            else:
+                # Not answered yet -> ALL get error!
+                for r in group:
+                    r.action = "error"
+                    r.messages.append({
+                        "level": "error",
+                        "field": "product_code",
+                        "text": "same code appears twice with different values",
+                    })
+    return stats
 
 
 def merge_rows_with_existing(

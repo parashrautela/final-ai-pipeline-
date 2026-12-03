@@ -491,8 +491,6 @@ async def _run_analyze_pipeline(job: dict[str, Any], user_id: str) -> dict[str, 
             norm = normalize_row(raw_r, mapped.column_map, mapped.value_maps)
             norm_rows.append(norm)
 
-    detect_intra_job_duplicates(norm_rows)
-
     # 5. Extract & Match Photos
     photo_summary = PhotoSummary()
     # Check if a zip file or loose images were uploaded
@@ -515,6 +513,14 @@ async def _run_analyze_pipeline(job: dict[str, Any], user_id: str) -> dict[str, 
         sb,
         user_id,
         "id, product_code, import_snapshot, raw_image_url, images, is_published, extra_attributes, title, jewellery_type, category, style, size, metal_purity, gross_weight, stone_weight, net_weight, stock_available, make_to_order_days, import_job_id",
+    )
+
+    # Repeated codes: the wholesaler's answer decides; "keep_all" copies avoid every code already in use.
+    dup_policy = (job.get("answers") or {}).get("q_dup_codes")
+    dup_stats = detect_intra_job_duplicates(
+        norm_rows,
+        policy=dup_policy,
+        taken_codes={str(p["product_code"]) for p in existing_products if p.get("product_code")},
     )
 
     if job["source_kind"] == "images_only":
@@ -554,6 +560,7 @@ async def _run_analyze_pipeline(job: dict[str, Any], user_id: str) -> dict[str, 
 
         # 3-Way merge
         summary = merge_rows_with_existing(norm_rows, existing_products, relevant_previous_codes=relevant_codes)
+        summary.update(dup_stats, duplicate_policy=dup_policy if dup_stats["duplicate_codes"] else None)
 
     # 7. Update catalogue_import_rows in DB
     await update_analysis_rows(sb, job_id, norm_rows)
