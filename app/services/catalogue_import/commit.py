@@ -15,6 +15,9 @@ Implements specifications from 01_ANTIGRAVITY_PLAN.md:
 from __future__ import annotations
 
 import asyncio
+import threading
+import httpx
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import os
@@ -23,13 +26,15 @@ import uuid
 
 from app.config import settings
 from app.db.repository import get_supabase
+from supabase import Client
 from app.logging import logger
 from app.services.storage import public_url_for, upload_file_to_storage, download_from_storage
 from app.services.catalogue_import.db import fetch_all_products
 from app.services.catalogue_import.photos import PhotoSummary, extract_photos_from_zip, process_and_strip_exif, get_cached_photo_url, cache_photo_url
 from app.services.catalogue_import.safe_fetch import validate_wholesaler_storage_path, safe_fetch_image
 
-CHUNK_SIZE = 100
+CHUNK_SIZE = 500  # rows fetched per round; plain new products are inserted in one call per round
+LINK_WORKERS = 8   # row -> product links written in parallel (each is its own small update)
 
 
 class CommitError(Exception):
@@ -83,7 +88,8 @@ async def commit_catalogue_import_job(
             raise CommitError(f"Job cannot be committed in status '{current.get('status')}'. Must be 'ready'.")
 
     # 2. Fetch existing products for this wholesaler
-    existing_products = fetch_all_products(
+    existing_products = await asyncio.to_thread(
+        fetch_all_products,
         sb,
         wholesaler_id,
         "id, product_code, import_snapshot, raw_image_url, images, ai_processing_state, is_published, extra_attributes",
@@ -126,19 +132,33 @@ async def commit_catalogue_import_job(
 
     while True:
         # Fetch uncommitted rows (product_id is null and action in actionable list)
-        uncommitted_res = sb.table("catalogue_import_rows").select("*").eq(
-            "job_id", job_id
-        ).in_(
-            "action", ["create", "update", "conflict", "unchanged"]
-        ).is_(
-            "product_id", "null"
-        ).order("id").limit(CHUNK_SIZE).execute()
+        uncommitted_res = await asyncio.to_thread(
+            lambda: sb.table("catalogue_import_rows").select("*").eq(
+                "job_id", job_id
+            ).in_(
+                "action", ["create", "update", "conflict", "unchanged"]
+            ).is_(
+                "product_id", "null"
+            ).order("id").limit(CHUNK_SIZE).execute()
+        )
 
         rows = uncommitted_res.data or []
         if not rows:
             break
 
+        # Fast path (4 Dec 2026: one product at a time ran ~20/s, 6 min for 7,336):
+        # plain new products (no photos) go in with ONE insert per round, "unchanged" rows are
+        # linked to their product, and all row links are written 8 at a time. Rows with photos,
+        # updates and conflicts keep the per-row path below.
+        handled_ids, created_n, unchanged_n = await _fast_path_round(
+            sb, rows, job, job_id, wholesaler_id, existing_by_code
+        )
+        total_created += created_n
+        total_unchanged += unchanged_n
+
         for row in rows:
+            if row["id"] in handled_ids:
+                continue
             # The Supabase calls below are blocking; yield once per row so the server keeps answering
             # (progress polling, other users) during a commit that can take minutes.
             await asyncio.sleep(0)
@@ -586,3 +606,116 @@ async def _update_or_create_profile(
             }).eq("id", p_id).execute()
             sb.table("catalogue_import_jobs").update({"profile_id": p_id}).eq("id", job_id).execute()
             return
+
+
+def _row_code(row: dict[str, Any]) -> str:
+    return (row.get("product_code") or "").strip().upper()
+
+
+_link_pool = ThreadPoolExecutor(max_workers=LINK_WORKERS, thread_name_prefix="import-link")
+_thread_clients = threading.local()
+
+
+def _thread_client() -> Any:
+    """One Supabase client per link thread: a shared sync HTTP/2 connection is not safe across threads
+    (8 threads on one client kept failing with 'Server disconnected')."""
+    client = getattr(_thread_clients, "sb", None)
+    if client is None:
+        from supabase import create_client
+        client = create_client(settings.SUPABASE_URL, settings.SUPABASE_SERVICE_ROLE_KEY)
+        _thread_clients.sb = client
+    return client
+
+
+def _link_rows_parallel(sb: Any, links: list[tuple[Any, Any]]) -> None:
+    """Write row -> product links concurrently (PostgREST can't set a different value per row in one call)."""
+    if not links:
+        return
+    own_clients = isinstance(sb, Client)  # real server: a client per thread; tests pass a fake
+
+    def _one(link: tuple[Any, Any]) -> None:
+        row_id, product_id = link
+        for attempt in (1, 2):
+            client = _thread_client() if own_clients else sb
+            try:
+                client.table("catalogue_import_rows").update({"product_id": product_id}).eq("id", row_id).execute()
+                return
+            except httpx.TransportError:
+                if not own_clients or attempt == 2:
+                    raise
+                _thread_clients.sb = None  # connection closed (e.g. the ~10,000-request limit): reconnect once
+
+    list(_link_pool.map(_one, links))  # re-raises the first failure; the outer commit retry resumes
+
+
+async def _fast_path_round(
+    sb: Any,
+    rows: list[dict[str, Any]],
+    job: dict[str, Any],
+    job_id: str,
+    wholesaler_id: str,
+    existing_by_code: dict[str, dict[str, Any]],
+) -> tuple[set, int, int]:
+    """Handle the rows that need no per-row work. Returns (handled row ids, created, unchanged)."""
+    handled: set = set()
+    links: list[tuple[Any, Any]] = []
+    created = unchanged = 0
+
+    plain_creates = []
+    seen_codes: set = set()
+    for row in rows:
+        code = _row_code(row)
+        action = row.get("action")
+        if action == "unchanged":
+            existing = existing_by_code.get(code)
+            if existing:
+                links.append((row["id"], existing["id"]))
+            handled.add(row["id"])
+            unchanged += 1
+        elif action == "create" and code and not (row.get("photo_refs") or []):
+            if code in existing_by_code:
+                # inserted by an interrupted earlier run: link, don't insert again
+                links.append((row["id"], existing_by_code[code]["id"]))
+                handled.add(row["id"])
+                created += 1
+            elif code not in seen_codes:
+                seen_codes.add(code)
+                plain_creates.append(row)
+
+    if plain_creates:
+        payloads = []
+        for row in plain_creates:
+            norm = row.get("normalized") or {}
+            payload = _build_product_payload(
+                wholesaler_id=wholesaler_id,
+                job_id=job_id,
+                code=row.get("product_code"),
+                norm=norm,
+                catalogue_id=job.get("catalogue_id"),
+            )
+            payload["import_snapshot"] = {**norm, "_photo_refs": []}
+            payloads.append(payload)
+        try:
+            res = await asyncio.to_thread(
+                lambda: sb.table("products").insert(payloads, default_to_null=False).execute()
+            )
+        except httpx.TransportError:
+            raise  # dropped connection: the outer commit retry resumes on a fresh one
+        except Exception as exc:
+            # One bad product fails the whole (atomic) insert: nothing was written, so these
+            # rows simply go through the slower per-row path, which reports the bad one.
+            logger.warning(f"Commit {job_id}: bulk insert of {len(payloads)} fell back to per-row: {exc}")
+            plain_creates = []
+            res = None
+        if res is not None:
+            by_code = {_row_code({"product_code": p.get("product_code")}): p for p in (res.data or [])}
+            for row in plain_creates:
+                product = by_code.get(_row_code(row))
+                if product:
+                    existing_by_code[_row_code(row)] = product
+                    links.append((row["id"], product["id"]))
+                    handled.add(row["id"])
+                    created += 1
+
+    await asyncio.to_thread(_link_rows_parallel, sb, links)
+    return handled, created, unchanged
