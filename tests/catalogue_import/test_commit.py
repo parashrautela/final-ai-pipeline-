@@ -276,6 +276,9 @@ async def test_auto_profile_reuse_and_not_in_file_calculation():
     }
 
     mock_sb = MagicMock()
+    mock_sb.rpc.side_effect = lambda fn, params: MagicMock(
+        execute=MagicMock(return_value=MagicMock(data=len(params["p_rows"])))
+    )
     # Profile query returns saved_profile
     mock_sb.table().select().eq().execute.return_value = MagicMock(data=[saved_profile])
 

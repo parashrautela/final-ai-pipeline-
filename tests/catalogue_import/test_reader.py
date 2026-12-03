@@ -382,6 +382,9 @@ async def test_concurrent_read_calls_atomic_claim():
 
     mock_sb = MagicMock()
     mock_sb.table.side_effect = mock_table
+    mock_sb.rpc.side_effect = lambda fn, params: MagicMock(
+        execute=MagicMock(return_value=MagicMock(data=len(params["p_rows"])))
+    )
 
     with patch("app.routers.catalogue_import.get_owned_job", side_effect=lambda j, u: dict(job_record)), \
          patch("app.routers.catalogue_import.get_supabase", return_value=mock_sb), \
