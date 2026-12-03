@@ -473,17 +473,11 @@ async def test_client_disconnect_during_commit_still_finishes():
          patch("app.routers.catalogue_import.get_supabase", return_value=mock_sb), \
          patch("app.routers.catalogue_import.commit_catalogue_import_job", side_effect=mock_commit_slow):
 
-        # Call commit in a task that gets cancelled (simulating client dropping connection)
-        client_task = asyncio.create_task(
-            commit_job_endpoint(job_id=job_id, background_tasks=BackgroundTasks(), user_id=user_id)
-        )
-        await asyncio.sleep(0.01)
-        client_task.cancel()
+        # The endpoint answers at once (big imports take minutes; the app polls for progress)
+        res = await commit_job_endpoint(job_id=job_id, background_tasks=BackgroundTasks(), user_id=user_id)
+        assert res["status"] == "committing"
 
-        with pytest.raises(asyncio.CancelledError):
-            await client_task
-
-        # Verify: underlying commit task was NOT cancelled and finishes!
+        # Verify: the commit keeps running in the background after the request is gone and finishes!
         await asyncio.wait_for(commit_finished.wait(), timeout=1.0)
         assert commit_finished.is_set()
 
@@ -808,6 +802,8 @@ async def test_concurrent_double_commit_atomic_claim_item_16():
             commit_job_endpoint(job_id=job_id, background_tasks=BackgroundTasks(), user_id=user_id),
             commit_job_endpoint(job_id=job_id, background_tasks=BackgroundTasks(), user_id=user_id),
         )
+        # The commit runs in the background now; let it finish before counting.
+        await asyncio.gather(*list(_commit_tasks.values()), return_exceptions=True)
 
     # Both returned successfully
     assert res1["status"] in ("done", "committing")
@@ -826,3 +822,38 @@ async def test_concurrent_double_commit_atomic_claim_item_16():
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_commit_resumes_after_dropped_database_connection():
+    """4 Dec 2026: Supabase closed the shared HTTP/2 connection after ~10,000 requests and a
+    7,892-row commit stopped halfway. A dropped connection must be retried on a fresh client."""
+    import httpx
+    from fastapi import BackgroundTasks
+    from app.routers import catalogue_import as ci
+
+    job_id, user_id = "job-drop-1", "user-1"
+    mock_job = {"id": job_id, "wholesaler_id": user_id, "status": "ready", "summary": {"create": 3}}
+    calls = {"n": 0}
+
+    async def flaky_commit(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.RemoteProtocolError("<ConnectionTerminated error_code:0, last_stream_id:19999>")
+        return {"create": 3}
+
+    mock_sb = MagicMock()
+    mock_sb.table.return_value.update.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[{"id": job_id}])
+    resets = MagicMock()
+    ci._commit_tasks.clear()
+    with patch("app.routers.catalogue_import.get_owned_job", AsyncMock(return_value=mock_job)), \
+         patch("app.routers.catalogue_import.get_supabase", return_value=mock_sb), \
+         patch("app.routers.catalogue_import.reset_supabase", resets), \
+         patch("app.routers.catalogue_import.asyncio.sleep", AsyncMock()), \
+         patch("app.routers.catalogue_import.commit_catalogue_import_job", side_effect=flaky_commit):
+        res = await ci.commit_job_endpoint(job_id=job_id, background_tasks=BackgroundTasks(), user_id=user_id)
+        assert res["status"] == "committing"
+        task = ci._commit_tasks[job_id]
+        assert await task == {"create": 3}
+    assert calls["n"] == 2
+    assert resets.call_count == 1

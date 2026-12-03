@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
 
 # pyrefly: ignore [missing-import]
+import httpx
 import sentry_sdk
 from fastapi import (
     BackgroundTasks,
@@ -36,6 +37,7 @@ from app.db.repository import (
     fetch_chamak_generation,
     fetch_job_by_id,
     get_supabase,
+    reset_supabase,
     spend_credits,
     update_chamak_generation,
     update_job_status,
@@ -187,7 +189,11 @@ async def ensure_cors_headers(request, call_next):
     # of the real error. This fallback makes sure the header is always there.
     try:
         response = await call_next(request)
-    except Exception:
+    except Exception as exc:
+        # Log it: this catch-all used to hide every crash (the 4 Dec import 500 had no log line).
+        logger.exception(f"Unhandled error on {request.method} {request.url.path}")
+        if isinstance(exc, httpx.TransportError):
+            reset_supabase()  # a dead shared connection would fail every following request too
         response = JSONResponse({"detail": "Internal Server Error"}, status_code=500)
 
     if "Access-Control-Allow-Origin" not in response.headers:

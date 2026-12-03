@@ -19,6 +19,17 @@ _TABLE: str = settings.DB_TABLE_NAME
 _FATAL_PGRST_CODES = {"PGRST205", "PGRST200", "PGRST106"}
 
 
+def reset_supabase() -> None:
+    """Forget the shared client so the next call opens a fresh connection.
+
+    Supabase closes an HTTP/2 connection after ~10,000 requests; the dead connection then
+    fails every request on it until the client is rebuilt (3 Dec 2026: a 7,892-row import
+    stopped at 4,964 products with ConnectionTerminated last_stream_id 19999).
+    """
+    global _client
+    _client = None
+
+
 def get_supabase() -> Client:
     """Return singleton Supabase client, creating on first use."""
     global _client

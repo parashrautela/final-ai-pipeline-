@@ -24,11 +24,12 @@ import io
 from typing import Any, Dict, List, Optional
 import uuid
 
+import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from app.auth import resolve_user_id
-from app.db.repository import get_supabase
+from app.db.repository import get_supabase, reset_supabase
 from app.logging import logger
 from app.services.catalogue_import.commit import commit_catalogue_import_job
 from app.services.catalogue_import.db import fetch_all_products, update_analysis_rows
@@ -642,6 +643,9 @@ async def resolve_conflicts(
     return {"status": "ok", "message": "Resolutions updated."}
 
 
+COMMIT_CONNECTION_RETRIES = 5
+
+
 @router.post("/jobs/{job_id}/commit")
 async def commit_job_endpoint(
     job_id: str,
@@ -656,21 +660,22 @@ async def commit_job_endpoint(
 
     existing_task = _commit_tasks.get(job_id)
     if existing_task and not existing_task.done():
-        try:
-            summary = await asyncio.shield(existing_task)
-            return {"job_id": job_id, "status": "done", "summary": summary}
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.error(f"Commit error for job {job_id}: {exc}")
-            raise HTTPException(status_code=500, detail=f"Commit failed: {exc}")
+        return {"job_id": job_id, "status": "committing", "message": "Commit already in progress."}
 
     # Atomic claim on /commit: only claim if status is 'ready'
-    sb = get_supabase()
-    claim_res = sb.table("catalogue_import_jobs").update(
-        # committed_at holds the commit START while committing; it's overwritten with the finish time
-        {"status": "committing", "committed_at": datetime.now(timezone.utc).isoformat()}
-    ).eq("id", job_id).eq("wholesaler_id", user_id).eq("status", "ready").execute()
+    def _claim():
+        return get_supabase().table("catalogue_import_jobs").update(
+            # committed_at holds the commit START while committing; it's overwritten with the finish time
+            {"status": "committing", "committed_at": datetime.now(timezone.utc).isoformat()}
+        ).eq("id", job_id).eq("wholesaler_id", user_id).eq("status", "ready").execute()
+
+    try:
+        claim_res = _claim()
+    except httpx.TransportError as exc:
+        # A dropped shared connection fails instantly; one retry on a fresh connection.
+        logger.warning(f"Commit claim for {job_id} hit a dropped connection ({exc!r}); retrying")
+        reset_supabase()
+        claim_res = _claim()
 
     if not claim_res.data:
         fresh = await get_owned_job(job_id, user_id)
@@ -690,13 +695,6 @@ async def commit_job_endpoint(
             if is_stale and (_commit_tasks.get(job_id) is None or _commit_tasks[job_id].done()):
                 logger.warning(f"Re-claiming stale stuck job {job_id} in status committing")
             else:
-                existing_task = _commit_tasks.get(job_id)
-                if existing_task and not existing_task.done():
-                    try:
-                        summary = await asyncio.shield(existing_task)
-                        return {"job_id": job_id, "status": "done", "summary": summary}
-                    except Exception:
-                        pass
                 return {"job_id": job_id, "status": "committing", "message": "Commit already in progress."}
         elif fresh.get("status") == "done":
             return {"job_id": job_id, "status": fresh["status"], "summary": fresh.get("summary") or {}}
@@ -708,25 +706,37 @@ async def commit_job_endpoint(
 
     async def _do_commit():
         try:
-            return await commit_catalogue_import_job(job_id, user_id, already_claimed=True)
+            # The commit resumes where it stopped (only unlinked rows are processed), so a dropped
+            # database connection is retried on a fresh one instead of leaving the job stuck.
+            for attempt in range(1, COMMIT_CONNECTION_RETRIES + 1):
+                try:
+                    return await commit_catalogue_import_job(job_id, user_id, already_claimed=True)
+                except httpx.TransportError as exc:
+                    if attempt == COMMIT_CONNECTION_RETRIES:
+                        raise
+                    logger.warning(f"Commit {job_id}: connection dropped ({exc!r}); resuming, attempt {attempt + 1}")
+                    reset_supabase()
+                    await asyncio.sleep(attempt)
+        except Exception as exc:
+            logger.error(f"Commit error for job {job_id}: {exc}", exc_info=exc)
+            try:
+                get_supabase().table("catalogue_import_jobs").update({
+                    "status": "failed",
+                    "error": "The import stopped partway. Upload the same file again: products already "
+                             "added are kept and only the rest are added.",
+                }).eq("id", job_id).eq("status", "committing").execute()
+            except Exception:
+                logger.exception(f"Could not mark commit {job_id} as failed")
+            raise
         finally:
             _commit_tasks.pop(job_id, None)
 
     task = asyncio.create_task(_do_commit())
     _commit_tasks[job_id] = task
+    task.add_done_callback(lambda t: None if t.cancelled() else t.exception())  # error already logged
 
-    try:
-        summary = await asyncio.shield(task)
-        return {"job_id": job_id, "status": "done", "summary": summary}
-    except asyncio.CancelledError:
-        # Client disconnected mid-commit! Shielded task keeps running to completion in background.
-        raise
-    except Exception as exc:
-        logger.error(f"Commit error for job {job_id}: {exc}", exc_info=exc)
-        fresh = await get_owned_job(job_id, user_id)
-        if fresh.get("status") in ("committing", "done"):
-            return {"job_id": job_id, "status": fresh["status"], "summary": fresh.get("summary") or {}}
-        raise HTTPException(status_code=500, detail=f"Commit failed: {exc}")
+    # Return at once: a big import takes minutes, so the app polls GET /jobs/{id} for progress.
+    return {"job_id": job_id, "status": "committing", "summary": job.get("summary") or {}}
 
 
 @router.get("/jobs/{job_id}")

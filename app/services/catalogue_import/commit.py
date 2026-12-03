@@ -139,6 +139,9 @@ async def commit_catalogue_import_job(
             break
 
         for row in rows:
+            # The Supabase calls below are blocking; yield once per row so the server keeps answering
+            # (progress polling, other users) during a commit that can take minutes.
+            await asyncio.sleep(0)
             action = row.get("action")
             code = (row.get("product_code") or "").strip().upper()
             norm = row.get("normalized") or {}
@@ -154,6 +157,15 @@ async def commit_catalogue_import_job(
                 continue
 
             if action == "create":
+                # An interrupted earlier run may have inserted this product without linking the row:
+                # link it instead of inserting again (the code is unique per wholesaler).
+                if code and code in existing_by_code:
+                    sb.table("catalogue_import_rows").update(
+                        {"product_id": existing_by_code[code]["id"]}
+                    ).eq("id", row["id"]).execute()
+                    total_created += 1
+                    continue
+
                 # Create new product
                 prod_data = _build_product_payload(
                     wholesaler_id=wholesaler_id,
