@@ -222,7 +222,7 @@ def normalize_row(
     else:
         # Check value maps first (e.g. user answered 'rg' -> 'rings')
         canon_type = None
-        for k, v in value_maps.get("jewellery_type", {}).items():
+        for k, v in sorted(value_maps.get("jewellery_type", {}).items(), key=lambda kv: len(kv[0]), reverse=True):
             if k.lower() in raw_type.lower():
                 canon_type = v
                 break
@@ -233,6 +233,9 @@ def normalize_row(
         if canon_type == "skip":
             norm.action = "skipped"
             norm.messages.append({"level": "info", "field": "jewellery_type", "text": f"row skipped due to type '{raw_type}'"})
+        elif canon_type == "leave_blank":
+            norm.jewellery_type = None
+            norm.messages.append({"level": "warning", "field": "jewellery_type", "text": f"jewellery type left blank for '{raw_type}'"})
         elif canon_type in CANONICAL_JEWELLERY_TYPES:
             norm.jewellery_type = normalize_chain_type(canon_type)
         else:

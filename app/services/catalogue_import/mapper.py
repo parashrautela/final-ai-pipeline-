@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -23,6 +24,7 @@ from app.services.catalogue_import.synonyms import (
     CANONICAL_PURITIES,
     CANONICAL_SIZES,
     CANONICAL_STYLES,
+    HEADER_SYNONYMS,
     match_header_synonym,
     match_value_synonym,
     normalize_header_text,
@@ -33,6 +35,15 @@ logger = logging.getLogger(__name__)
 UNSUPPORTED_TYPES_TO_PROMPT = {"anklet", "payal", "kamarbandh", "bichhiya", "waist belt"}
 UNSUPPORTED_STYLES_TO_PROMPT = {"temple"}
 UNSUPPORTED_PURITIES_TO_PROMPT = {"21k", "20k", "995"}
+MAX_DISTINCT_TYPE_VALUES_TO_PROMPT = 40
+TITLE_REMAP_HEADERS = {normalize_header_text(s) for s in HEADER_SYNONYMS["title"]} | {
+    "product",
+    "item",
+    "design",
+    "product description",
+    "product title",
+    "item title",
+}
 
 
 @dataclass
@@ -85,6 +96,116 @@ def extract_sample_values(read_result: ReadResult, col_name: str, limit: int = 3
             if len(samples) >= limit:
                 break
     return samples
+
+
+def _code_column_score(read_result: ReadResult, col: str) -> tuple[float, float, float, float, float]:
+    """Score how strongly a column's values resemble product codes."""
+    non_empty = [
+        str(r.raw.get(col, "")).strip()
+        for r in read_result.rows
+        if str(r.raw.get(col, "")).strip()
+    ]
+    _, header_conf = match_header_synonym(col)
+    if not non_empty:
+        return (-1.0, 0.0, 0.0, 0.0, header_conf)
+
+    distinct_ratio = len({v.lower() for v in non_empty}) / len(non_empty)
+    alnum_ratio = sum(
+        1
+        for v in non_empty
+        if re.fullmatch(r"[A-Za-z0-9._/-]+", v) and any(ch.isalnum() for ch in v)
+    ) / len(non_empty)
+    digit_ratio = sum(1 for v in non_empty if any(ch.isdigit() for ch in v)) / len(non_empty)
+    avg_len = sum(len(v) for v in non_empty) / len(non_empty)
+    return (distinct_ratio, alnum_ratio, digit_ratio, -avg_len, header_conf)
+
+
+def _resolve_duplicate_product_codes(
+    read_result: ReadResult,
+    all_headers: list[str],
+    column_map: dict[str, str],
+) -> None:
+    """Keep the most code-like product_code column; remap extras to title or ignore."""
+    code_cols = [h for h in all_headers if column_map.get(h) == "product_code"]
+    for col, target in column_map.items():
+        if target == "product_code" and col not in code_cols:
+            code_cols.append(col)
+
+    if len(code_cols) <= 1:
+        return
+
+    best_col = max(code_cols, key=lambda col: _code_column_score(read_result, col))
+    for col in code_cols:
+        if col == best_col:
+            continue
+        if normalize_header_text(col) in TITLE_REMAP_HEADERS:
+            column_map[col] = "title"
+        else:
+            column_map[col] = "ignore"
+
+
+def _ignore_uninformative_type_columns(
+    read_result: ReadResult,
+    column_map: dict[str, str],
+    value_maps: dict[str, dict[str, str]],
+) -> None:
+    """Ignore a jewellery_type column when it has only one unrecognised constant value."""
+    type_value_map = value_maps.get("jewellery_type", {})
+    for col, target in list(column_map.items()):
+        if target != "jewellery_type":
+            continue
+        non_blank = [
+            str(r.raw.get(col, "")).strip()
+            for r in read_result.rows
+            if str(r.raw.get(col, "")).strip()
+        ]
+        distinct_low = {v.lower() for v in non_blank}
+        if len(distinct_low) != 1:
+            continue
+        sample_val = non_blank[0]
+        val_low = sample_val.lower()
+        canon, _ = match_value_synonym("jewellery_type", sample_val)
+        in_value_maps = any(k.lower() in val_low for k in type_value_map)
+        if canon is None and not in_value_maps:
+            column_map[col] = "ignore"
+
+
+def _get_type_source_for_row(
+    raw: dict[str, str],
+    column_map: dict[str, str],
+) -> tuple[Optional[str], str]:
+    """Return (raw_col, trimmed_val) that normalize_row will inspect for jewellery_type."""
+    type_col = next((c for c in raw if column_map.get(c) == "jewellery_type"), None)
+    if type_col:
+        val = str(raw.get(type_col, "")).strip()
+        if val:
+            return type_col, val
+    desc_col = next(
+        (
+            c
+            for c in raw
+            if column_map.get(c) in ("description", "title")
+            or c.lower() in ("description", "desc")
+        ),
+        None,
+    )
+    if desc_col:
+        return desc_col, str(raw.get(desc_col, "")).strip()
+    return None, ""
+
+
+def _is_recognised_jewellery_type(
+    val: str,
+    v_low: str,
+    type_value_map: dict[str, str],
+) -> bool:
+    """Return True if val is already covered by value_maps, synonyms, or canonical type words."""
+    if any(k.lower() in v_low for k in type_value_map):
+        return True
+    canon, _ = match_value_synonym("jewellery_type", val)
+    if canon is not None:
+        return True
+    return any(re.search(r"\b" + re.escape(ct) + r"\b", v_low) for ct in CANONICAL_JEWELLERY_TYPES)
 
 
 def check_profile_match(headers: list[str], profile: dict[str, Any]) -> bool:
@@ -281,7 +402,7 @@ def analyze_import(
                 val_mapped = str(ans_val).strip().lower()
                 if "skip" in val_mapped:
                     val_mapped = "skip"
-                elif "leave blank" in val_mapped:
+                elif ("leave" in val_mapped and "blank" in val_mapped) or val_mapped == "leave_blank":
                     val_mapped = "leave_blank"
                 value_maps[target_field][raw_token.lower()] = val_mapped
         elif ans_key.startswith("q_col_"):
@@ -290,16 +411,23 @@ def analyze_import(
             if len(parts) >= 3:
                 col_name = parts[2]
                 ans_str = str(ans_val).strip()
-                if "gross" in ans_str.lower():
+                ans_low = ans_str.lower()
+                if "gross" in ans_low:
                     column_map[col_name] = "gross_weight"
-                elif "net" in ans_str.lower():
+                elif "net" in ans_low:
                     column_map[col_name] = "net_weight"
-                elif "ignore" in ans_str.lower():
+                elif "stone" in ans_low:
+                    column_map[col_name] = "stone_weight"
+                elif "ignore" in ans_low:
                     column_map[col_name] = "ignore"
-                elif "extra" in ans_str.lower():
+                elif "extra" in ans_low:
                     column_map[col_name] = f"extra:{col_name}"
-                elif "stock" in ans_str.lower() or "ready" in ans_str.lower():
+                elif "stock" in ans_low or "ready" in ans_low:
                     column_map[col_name] = "stock_available"
+                elif ans_low in ("product title", "title"):
+                    column_map[col_name] = "title"
+                elif ans_low == "description":
+                    column_map[col_name] = "description"
                 else:
                     column_map[col_name] = ans_str
 
@@ -440,7 +568,26 @@ def analyze_import(
                     )
                 )
 
+    # Resolve duplicate product_code mappings and constant uninformative type columns
+    _resolve_duplicate_product_codes(read_result, all_headers, column_map)
+    _ignore_uninformative_type_columns(read_result, column_map, value_maps)
+
     # ── 4. Value Scanning for Unsupported/Ambiguous Enums ────────────────────
+    # Collect distinct values from whichever column normalize_row uses for jewellery_type
+    type_value_counts: Counter[str] = Counter()
+    type_value_samples: dict[str, str] = {}
+    type_value_columns: dict[str, str] = {}
+    for r in read_result.rows:
+        src_col, src_val = _get_type_source_for_row(r.raw, column_map)
+        if src_col and src_val:
+            v_low = src_val.lower()
+            type_value_counts[v_low] += 1
+            if v_low not in type_value_samples:
+                type_value_samples[v_low] = src_val
+                type_value_columns[v_low] = src_col
+
+    scan_small_types = len(type_value_counts) <= MAX_DISTINCT_TYPE_VALUES_TO_PROMPT
+
     # Scan raw values in mapped columns
     for r in read_result.rows:
         for raw_col, val in r.raw.items():
@@ -482,9 +629,8 @@ def analyze_import(
                             )
                         )
 
-            # Check Jewellery Type
-            elif target_field == "jewellery_type":
-                # Check if entire cell or any token is an unsupported type
+            # Check Jewellery Type (fallback for sheets with > 40 distinct type strings)
+            elif not scan_small_types and target_field == "jewellery_type":
                 words = re.findall(r"\w+", v_low)
                 for w in words:
                     if w in UNSUPPORTED_TYPES_TO_PROMPT and w not in value_maps["jewellery_type"]:
@@ -501,8 +647,8 @@ def analyze_import(
                                 )
                             )
 
-            # If column is Title or Description, check for embedded unsupported types (like ANKLET / PAYAL in Fixture C)
-            elif target_field in ("title", "description") or raw_col.lower() in ("description", "desc"):
+            # Embedded unsupported types in Title/Description for sheets with > 40 distinct values
+            elif not scan_small_types and (target_field in ("title", "description") or raw_col.lower() in ("description", "desc")):
                 words = re.findall(r"\w+", v_low)
                 for w in words:
                     if w in ("anklet", "payal", "kamarbandh") and w not in value_maps["jewellery_type"]:
@@ -518,6 +664,22 @@ def analyze_import(
                                     options=["Skip rows with this type", "Leave type blank", "Other"],
                                 )
                             )
+
+    if scan_small_types and type_value_counts:
+        type_options = list(CANONICAL_JEWELLERY_TYPES) + ["Skip rows with this type", "Leave type blank"]
+        for v_low, _count in type_value_counts.most_common():
+            val = type_value_samples[v_low]
+            if not _is_recognised_jewellery_type(val, v_low, value_maps["jewellery_type"]):
+                questions.append(
+                    Question(
+                        id=f"q_val_type_{v_low}",
+                        kind="value",
+                        text=f"What kind of jewellery is '{val}'?",
+                        column=type_value_columns[v_low],
+                        sample_values=[val],
+                        options=list(type_options),
+                    )
+                )
 
     # Deduplicate questions by ID and cap at 8 questions per round
     seen_ids = set()
