@@ -17,7 +17,7 @@ def _rows():
 def test_unanswered_is_unchanged_both_copies_error():
     rows = _rows()
     stats = detect_intra_job_duplicates(rows)
-    assert stats == {"duplicate_codes": 1, "duplicate_rows": 2}
+    assert stats == {"duplicate_codes": 1, "duplicate_rows": 2, "duplicate_examples": ["0015"]}
     assert rows[0].is_error and rows[2].is_error
     assert rows[3].action == "duplicate_skipped"  # identical copies still auto-skipped
 

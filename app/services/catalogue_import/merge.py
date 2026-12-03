@@ -63,13 +63,14 @@ def detect_intra_job_duplicates(
     rows: list[NormalizedRow],
     policy: Optional[str] = None,
     taken_codes: Optional[set[str]] = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """
     Checks for duplicate codes within one job:
     - Identical rows: keep one, mark other as 'duplicate_skipped'.
     - Same code with different values: the wholesaler's answer to q_dup_codes decides
       (keep_first / keep_last / keep_all as CODE-2, CODE-3 / skip_all); unanswered = 'error' on every copy.
-    Returns {"duplicate_codes": codes repeated with different values, "duplicate_rows": rows involved}.
+    Returns {"duplicate_codes": codes repeated with different values, "duplicate_rows": rows involved,
+    "duplicate_examples": up to 3 of those codes}.
     """
     by_code: dict[str, list[NormalizedRow]] = {}
     for r in rows:
@@ -79,7 +80,7 @@ def detect_intra_job_duplicates(
         c = r.product_code.upper()
         by_code.setdefault(c, []).append(r)
 
-    stats = {"duplicate_codes": 0, "duplicate_rows": 0}
+    stats: dict[str, Any] = {"duplicate_codes": 0, "duplicate_rows": 0, "duplicate_examples": []}
     used = {c.upper() for c in (taken_codes or set())} | set(by_code)
     for code, group in by_code.items():
         if len(group) <= 1:
@@ -107,6 +108,8 @@ def detect_intra_job_duplicates(
         else:
             stats["duplicate_codes"] += 1
             stats["duplicate_rows"] += len(group)
+            if len(stats["duplicate_examples"]) < 3:
+                stats["duplicate_examples"].append(group[0].product_code)
             if policy in ("keep_first", "keep_last"):
                 keep = group[0] if policy == "keep_first" else group[-1]
                 for r in group:
